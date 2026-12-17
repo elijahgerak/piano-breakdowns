@@ -24,6 +24,7 @@ input[type=file]{position:absolute;inset:0;opacity:0;cursor:pointer;width:100%}
 .fill{height:100%;width:0;background:var(--note);border-radius:3px;transition:width .2s}
 .row{display:flex;justify-content:space-between;color:var(--dim);font-size:14px}
 .err{color:#f0a3a3;font-size:14px;display:none}
+.again{display:none;justify-self:start;min-height:44px;padding:0 18px;border:0;border-radius:12px;background:#24272c;color:var(--ink);font:600 15px/1 inherit;cursor:pointer}.again:hover{background:#2c3036}
 .foot{color:var(--faint);font-size:13px;text-align:center}
 body.busy .drop{display:none}body.busy .work{display:grid}
 @media (prefers-reduced-motion:reduce){*{transition:none!important}}
@@ -42,9 +43,26 @@ body.busy .drop{display:none}body.busy .work{display:grid}
     <div class="track"><div class="fill" id="fill"></div></div>
     <div class="row"><span id="stage">Loading</span><span id="pct"></span></div>
     <div class="err" id="err"></div>
+    <button class="again" id="again" onclick="location.reload()">Try another file</button>
   </section>
   <div class="foot">Runs in your browser. Nothing is uploaded.</div>
 </main>
+<script>
+// Plain script: shows any failure on screen, even if the main module can't start in this browser.
+window.showProblem = function (msg) {
+  document.body.classList.add('busy');
+  var e = document.getElementById('err'), st = document.getElementById('stage');
+  if (!e) return;
+  e.textContent = msg + ' (' + (navigator.userAgent.match(/(Version\/[\d.]+ .*Safari|Chrome\/[\d]+|Firefox\/[\d]+|CriOS\/[\d]+|FxiOS\/[\d]+)/) || [navigator.userAgent])[0] + ')';
+  e.style.display = 'block'; if (st) st.textContent = 'Stopped';
+  var ag = document.getElementById('again'); if (ag) ag.style.display = 'block';
+};
+window.addEventListener('error', function (ev) { window.showProblem('Error: ' + (ev.message || 'script failed')); });
+window.addEventListener('unhandledrejection', function (ev) { window.showProblem('Error: ' + ((ev.reason && ev.reason.message) || ev.reason)); });
+document.getElementById('file').addEventListener('change', function () {
+  if (!window.__bpStarted) setTimeout(function () { if (!window.__bpStarted) window.showProblem("This browser couldn't start the page. Try the latest Safari or Chrome."); }, 1500);
+});
+</script>
 <script type="module">
 {
 const $ = id => document.getElementById(id);
@@ -52,7 +70,27 @@ const PIANO = [];  // Salamander samples: A, C, D#, F# in every octave
 for (let p = 21; p <= 108; p++) if ([0, 3, 6, 9].includes(p % 12)) PIANO.push([p, { 0: 'C', 3: 'Ds', 6: 'Fs', 9: 'A' }[p % 12] + (Math.floor(p / 12) - 1)]);
 
 const set = (stage, f) => { $('stage').textContent = stage; $('pct').textContent = f == null ? '' : Math.round(f * 100) + '%'; $('fill').style.width = ((f ?? 0) * 100) + '%'; };
-const fail = msg => { $('err').textContent = msg; $('err').style.display = 'block'; $('stage').textContent = 'Stopped'; };
+const fail = msg => window.showProblem(msg);
+window.__bpStarted = true;
+
+// 22.05 kHz mono for the model: the browser's resampler when it allows it, else a plain one
+async function toMono22k(buf) {
+  const OAC = window.OfflineAudioContext || window.webkitOfflineAudioContext;
+  try {
+    const off = new OAC(1, Math.ceil(buf.duration * 22050), 22050);
+    const src = off.createBufferSource(); src.buffer = buf; src.connect(off.destination); src.start(0);
+    return await new Promise((ok, no) => { off.oncomplete = e => ok(e.renderedBuffer); const r = off.startRendering(); if (r && r.then) r.then(ok, no); });
+  } catch (e) {
+    const n = Math.ceil(buf.duration * 22050), step = buf.sampleRate / 22050, out = new Float32Array(n);
+    const chans = Array.from({ length: buf.numberOfChannels }, (_, c) => buf.getChannelData(c));
+    for (let i = 0; i < n; i++) {   // average over each output sample's span (simple low-pass)
+      const a = Math.floor(i * step), b = Math.max(a + 1, Math.floor((i + 1) * step)); let sum = 0, k = 0;
+      for (const ch of chans) for (let j = a; j < b && j < ch.length; j++) { sum += ch[j]; k++; }
+      out[i] = k ? sum / k : 0;
+    }
+    return { getChannelData: () => out, numberOfChannels: 1, sampleRate: 22050, length: n, duration: n / 22050 };
+  }
+}
 
 async function run(file) {
   document.body.classList.add('busy'); $('err').style.display = 'none';
@@ -68,16 +106,15 @@ async function run(file) {
     set('Reading audio', 0.05);
     const ctx = new (window.AudioContext || window.webkitAudioContext)();
     let decoded;
-    try { decoded = await ctx.decodeAudioData(bytes.slice(0)); } catch { throw new Error("This file can't be read as audio. Try an mp3, m4a or wav."); }
-    ctx.close();
-    const off = new OfflineAudioContext(1, Math.ceil(decoded.duration * 22050), 22050);
-    const src = off.createBufferSource(); src.buffer = decoded; src.connect(off.destination); src.start();
-    const mono = await off.startRendering();
+    try { decoded = await new Promise((ok, no) => { const r = ctx.decodeAudioData(bytes.slice(0), ok, no); if (r && r.then) r.then(ok, no); }); }
+    catch { throw new Error("This file can't be read as audio. Try an mp3, m4a or wav."); }
+    try { ctx.close(); } catch {}
+    const mono = await toMono22k(decoded);
 
     set('Listening', 0.08);
     const model = new bp.BasicPitch(new URL('lib/model/model.json', location.href).href);
     const frames = [], onsets = [], contours = [];
-    await model.evaluateModel(mono, (f, o, c) => { frames.push(...f); onsets.push(...o); contours.push(...c); },
+    await model.evaluateModel(mono.getChannelData(0), (f, o, c) => { frames.push(...f); onsets.push(...o); contours.push(...c); },
       p => set('Listening', 0.08 + p * 0.88));
     set('Building player', 0.97);
     const raw = bp.noteFramesToTime(bp.addPitchBendsToNoteEvents(contours, bp.outputToNotesPoly(frames, onsets, 0.5, 0.3, 7, true, null, null, true)));
@@ -102,7 +139,7 @@ async function run(file) {
     document.open(); document.write(html); document.close();
   } catch (e) {
     console.error(e);
-    fail(e.message && e.message !== 'player' ? e.message : 'Something went wrong. Reload the page and try again.');
+    fail(e && e.message === 'player' ? "The player couldn't load. Check the connection and reload." : 'Error: ' + ((e && e.message) || e));
   }
 }
 
