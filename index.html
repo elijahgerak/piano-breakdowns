@@ -1,4 +1,118 @@
 <!DOCTYPE html>
-<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>Piano breakdowns</title>
-<style>html,body{margin:0;height:100%;background:#0c0d0f;color:#a0a4ab;font:15px -apple-system,system-ui,sans-serif;display:grid;place-items:center}</style>
-</head><body><p>Open a song link to practice it.</p></body></html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Piano breakdown</title>
+<meta name="claude:search" content="Drop in a piano recording and it turns into falling notes over a keyboard you can slow down and loop to learn the part. Transcription runs in the browser; nothing is uploaded. Dark, minimal, like a piano-roll practice tool.">
+<style>
+:root{--bg:#0c0d0f;--surface:#15171a;--line:#2a2d33;--ink:#eceef1;--dim:#a0a4ab;--faint:#8a8e96;--note:#7fb2e5;color-scheme:dark}
+*{box-sizing:border-box;min-width:0}
+html,body{height:100%}
+body{margin:0;background:var(--bg);color:var(--ink);font:16px/1.5 -apple-system,BlinkMacSystemFont,"SF Pro Text","Inter",system-ui,sans-serif;display:grid;place-items:center;padding:20px}
+main{width:min(480px,100%);display:grid;gap:14px}
+.drop{position:relative;display:grid;place-items:center;align-content:center;gap:6px;text-align:center;min-height:300px;padding:32px 24px;border:1.5px dashed var(--line);border-radius:22px;background:var(--surface);cursor:pointer;transition:border-color .15s,background .15s}
+.drop:hover,.drop.over{border-color:var(--note);background:#171b20}
+.drop:focus-within{outline:2px solid var(--note);outline-offset:3px}
+.drop svg{width:54px;height:40px;margin-bottom:10px}
+h1{margin:0;font-size:20px;font-weight:600;letter-spacing:-.01em}
+.sub{color:var(--faint);font-size:14px}
+input[type=file]{position:absolute;inset:0;opacity:0;cursor:pointer;width:100%}
+.work{display:none;gap:14px;min-height:300px;align-content:center;padding:32px 28px;border-radius:22px;background:var(--surface)}
+.work h1{white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.track{height:6px;border-radius:3px;background:#22252a;overflow:hidden}
+.fill{height:100%;width:0;background:var(--note);border-radius:3px;transition:width .2s}
+.row{display:flex;justify-content:space-between;color:var(--dim);font-size:14px}
+.err{color:#f0a3a3;font-size:14px;display:none}
+.foot{color:var(--faint);font-size:13px;text-align:center}
+body.busy .drop{display:none}body.busy .work{display:grid}
+@media (prefers-reduced-motion:reduce){*{transition:none!important}}
+</style>
+</head>
+<body>
+<main>
+  <label class="drop" id="drop">
+    <input type="file" id="file" accept="audio/*,video/*,.mp3,.m4a,.wav,.aif,.aiff,.flac,.mp4,.mov" aria-label="Choose a piano recording">
+    <svg viewBox="0 0 54 40" aria-hidden="true"><rect x="0" y="0" width="54" height="40" rx="6" fill="#7fb2e5"/><g fill="#0c0d0f"><rect x="13" y="0" width="2" height="40"/><rect x="26" y="0" width="2" height="40"/><rect x="39" y="0" width="2" height="40"/><rect x="9" y="0" width="9" height="23" rx="1.5"/><rect x="22" y="0" width="9" height="23" rx="1.5"/><rect x="35" y="0" width="9" height="23" rx="1.5"/></g></svg>
+    <h1>Drop a piano recording</h1>
+    <div class="sub">or tap to choose a file</div>
+  </label>
+  <section class="work" aria-live="polite">
+    <h1 id="song"></h1>
+    <div class="track"><div class="fill" id="fill"></div></div>
+    <div class="row"><span id="stage">Loading</span><span id="pct"></span></div>
+    <div class="err" id="err"></div>
+  </section>
+  <div class="foot">Runs in your browser. Nothing is uploaded.</div>
+</main>
+<script type="module">
+{
+const $ = id => document.getElementById(id);
+const PIANO = [];  // Salamander samples: A, C, D#, F# in every octave
+for (let p = 21; p <= 108; p++) if ([0, 3, 6, 9].includes(p % 12)) PIANO.push([p, { 0: 'C', 3: 'Ds', 6: 'Fs', 9: 'A' }[p % 12] + (Math.floor(p / 12) - 1)]);
+
+const set = (stage, f) => { $('stage').textContent = stage; $('pct').textContent = f == null ? '' : Math.round(f * 100) + '%'; $('fill').style.width = ((f ?? 0) * 100) + '%'; };
+const fail = msg => { $('err').textContent = msg; $('err').style.display = 'block'; $('stage').textContent = 'Stopped'; };
+
+async function run(file) {
+  document.body.classList.add('busy'); $('err').style.display = 'none';
+  const title = file.name.replace(/\.[^.]+$/, '').trim() || 'Piano';
+  $('song').textContent = title; document.title = title + ' · Piano breakdown';
+  try {
+    set('Loading', 0.02);
+    const [bp, tpl, bytes] = await Promise.all([
+      import('./lib/basic-pitch.js'),
+      fetch('lib/player.tpl.html').then(r => { if (!r.ok) throw new Error('player'); return r.text(); }),
+      file.arrayBuffer(),
+    ]);
+    set('Reading audio', 0.05);
+    const ctx = new (window.AudioContext || window.webkitAudioContext)();
+    let decoded;
+    try { decoded = await ctx.decodeAudioData(bytes.slice(0)); } catch { throw new Error("This file can't be read as audio. Try an mp3, m4a or wav."); }
+    ctx.close();
+    const off = new OfflineAudioContext(1, Math.ceil(decoded.duration * 22050), 22050);
+    const src = off.createBufferSource(); src.buffer = decoded; src.connect(off.destination); src.start();
+    const mono = await off.startRendering();
+
+    set('Listening', 0.08);
+    const model = new bp.BasicPitch(new URL('lib/model/model.json', location.href).href);
+    const frames = [], onsets = [], contours = [];
+    await model.evaluateModel(mono, (f, o, c) => { frames.push(...f); onsets.push(...o); contours.push(...c); },
+      p => set('Listening', 0.08 + p * 0.88));
+    set('Building player', 0.97);
+    const raw = bp.noteFramesToTime(bp.addPitchBendsToNoteEvents(contours, bp.outputToNotesPoly(frames, onsets, 0.5, 0.3, 7, true, null, null, true)));
+    const notes = raw.filter(n => n.pitchMidi >= 21 && n.pitchMidi <= 108)
+      .map(n => { const s = +n.startTimeSeconds.toFixed(3), e = +(n.startTimeSeconds + n.durationSeconds).toFixed(3);
+                  const v = Math.max(20, Math.min(127, Math.round(25 + n.amplitude * 130)));
+                  return [s, e, n.pitchMidi, v, e]; })
+      .sort((a, b) => a[0] - b[0] || a[2] - b[2]);
+    if (!notes.length) throw new Error('No piano notes were found in this recording.');
+
+    let bin = ''; const u8 = new Uint8Array(bytes);
+    for (let i = 0; i < u8.length; i += 0x8000) bin += String.fromCharCode.apply(null, u8.subarray(i, i + 0x8000));
+    const data = { title, duration: +decoded.duration.toFixed(3), notes, pedal: [], share: false,
+                   audioType: file.type || 'audio/mpeg', credit: 'Basic Pitch · Salamander piano' };
+    const bank = { samples: {}, notes: [], layers: [], remote: { base: new URL('lib/piano/', location.href).href, files: PIANO } };
+    const esc = s => s.replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+    const html = tpl.replace('/*__DATA__*/null', () => JSON.stringify(data).replace(/</g, '\\u003c'))
+      .replace('__AUDIO__', () => btoa(bin)).replace('__TITLE__', () => esc(title))
+      .replace('__BANK__', () => JSON.stringify(bank)).replace('__MIDI__', '');
+    set('Building player', 1);
+    window.__lastBreakdown = { notes: notes.length };
+    document.open(); document.write(html); document.close();
+  } catch (e) {
+    console.error(e);
+    fail(e.message && e.message !== 'player' ? e.message : 'Something went wrong. Reload the page and try again.');
+  }
+}
+
+const drop = $('drop');
+$('file').addEventListener('change', e => { const f = e.target.files[0]; if (f) run(f); });
+for (const t of ['dragenter', 'dragover']) drop.addEventListener(t, e => { e.preventDefault(); drop.classList.add('over'); });
+for (const t of ['dragleave', 'drop']) drop.addEventListener(t, () => drop.classList.remove('over'));
+addEventListener('dragover', e => e.preventDefault());
+addEventListener('drop', e => { e.preventDefault(); const f = e.dataTransfer.files[0]; if (f) run(f); });
+}
+</script>
+</body>
+</html>
